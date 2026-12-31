@@ -1,0 +1,59 @@
+{
+  "format": "SNMK0001",
+  "files": [
+    {
+      "file": "data/sensemakr_ols_iv_10k.bin",
+      "description": "Primary OLS + 2SLS/IV + AR + Oster sensitivity fixture (N=10,000, K_x=8, K_b=4, M_g=21)",
+      "size_bytes": 880160,
+      "sha256": "a3178834ee3a95c12e5891cea96a023e95371299e27e6a3dd6891bbda3aa7d42",
+      "params": {
+        "N": 10000,
+        "K_x": 8,
+        "K_b": 4,
+        "M_g": 21,
+        "has_iv": 1,
+        "q": 1.0,
+        "alpha": 0.05,
+        "kd": 1.0,
+        "ky": 1.0,
+        "oster_rmax": 0.0,
+        "oster_delta": 1.0,
+        "tau0": 0.0,
+        "grid_max_r2": 0.5,
+        "seed": 20261231,
+        "bench_idx": [
+          1,
+          2,
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "file": "data/sensemakr_edge_ols.bin",
+      "description": "Edge OLS + cubic Oster fixture with odd N, odd M_g, q=0.5, delta=1.5 (N=121, K_x=4, K_b=2, M_g=11)",
+      "size_bytes": 5952,
+      "sha256": "20c28b6bcba40fac1eeca6a1b4242776a70f1286add89c92c3800900c61f3550",
+      "params": {
+        "N": 121,
+        "K_x": 4,
+        "K_b": 2,
+        "M_g": 11,
+        "has_iv": 0,
+        "q": 0.5,
+        "alpha": 0.05,
+        "kd": 2.0,
+        "ky": 1.5,
+        "oster_rmax": 0.9,
+        "oster_delta": 1.5,
+        "tau0": 0.1,
+        "grid_max_r2": 0.6,
+        "seed": 991231,
+        "bench_idx": [
+          1,
+          3
+        ]
+      }
+    }
+  ]
+}
