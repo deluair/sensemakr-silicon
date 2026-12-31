@@ -103,7 +103,10 @@ def test_zero_private_leaks_and_no_github_workflows() -> None:
     assert not (ROOT / ".github" / "workflows").exists(), ".github/workflows must not exist (CI is local)"
     leaks = []
     self_rel = pathlib.Path("tests/test_binary_hygiene.py")
-    for p in ROOT.rglob("*"):
+    files = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard"], text=True, cwd=ROOT
+    )
+    for p in (ROOT / f for f in files.splitlines()):
         if not p.is_file():
             continue
         rel = p.relative_to(ROOT)

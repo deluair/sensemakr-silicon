@@ -5,6 +5,18 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+if git ls-files | grep -E '(^|/)(\.(status|prompt\.txt|runner\.sh|run\.log|events\.jsonl|last\.md)|.*\.(DONE|log|dta)|target/.*|__pycache__/.*)$'; then
+    echo "Tracked runner artifacts" >&2
+    exit 1
+fi
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+if [[ -x /tmp/sota-venv/bin/python ]]; then
+    PY=/tmp/sota-venv/bin/python
+else
+    uv sync --locked --python 3.12
+    PY=.venv/bin/python
+fi
+
 echo "[1/6] Checking zero .github/workflows & zero private leakage..."
 if [[ -d ".github/workflows" ]]; then
     echo "ERROR: .github/workflows must not exist (CI is strictly local)." >&2
@@ -20,6 +32,7 @@ python3 - <<'EOF'
 import pathlib
 import re
 import sys
+import subprocess
 
 root = pathlib.Path(".")
 # Dynamically construct patterns so no raw private literals appear in scripts/verify.sh
@@ -40,7 +53,7 @@ skip_dirs = {".git", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache", "bu
 hygiene_test = pathlib.Path("tests/test_binary_hygiene.py")
 
 leaks = []
-for p in root.rglob("*"):
+for p in map(pathlib.Path, subprocess.check_output(["git","ls-files","--cached","--others","--exclude-standard"],text=True).splitlines()):
     if not p.is_file() or any(part in skip_dirs for part in p.parts):
         continue
     if p.suffix.lower() not in suffixes or p == hygiene_test:
@@ -56,7 +69,8 @@ print("  PASS: zero private leaks")
 EOF
 
 echo "[2/6] Verifying data/manifest.json SHA-256 receipts..."
-uv run --with numpy,scipy python3 data/build_dataset.py --check
+Rscript --vanilla scripts/ensure_r.R
+"$PY" data/build_dataset.py --check
 
 echo "[3/6] Emitting build/silicon_sensemakr & verifying byte-reproducibility + compiling strict IEEE-754 C..."
 mkdir -p build
@@ -72,39 +86,14 @@ rm -f "$TMP_ARM"
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/sensemakr.c -lm -o build/c_sensemakr
 
 echo "[4/6] Running ruff check..."
-uvx ruff check silicon/ baselines/ tests/ benchmarks/ data/
+uvx ruff@0.17.8 check silicon/ baselines/ tests/ benchmarks/ data/
 
 echo "[5/6] Running pytest (binary hygiene + Class A parity + malformed/singular guards)..."
-uv run --with pytest,numpy,scipy pytest -q
+"$PY" -m pytest -q
 
 echo "[6/6] Executing benchmarks to temp receipt & validating committed benchmarks/results.json..."
 TMP_RES="$(mktemp /tmp/sensemakr_bench.XXXXXX)"
 trap 'rm -f "$TMP_RES"' EXIT
-uv run --with numpy,scipy python3 benchmarks/run_benchmarks.py --out "$TMP_RES"
-python3 - "$TMP_RES" <<'EOF'
-import json
-import math
-import pathlib
-import sys
-
-live_res = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-committed = json.loads(pathlib.Path("benchmarks/results.json").read_text(encoding="utf-8"))
-for res in (live_res, committed):
-    assert res["repo"] == "sensemakr-silicon"
-    assert res["primary_host"] == "m5"
-    for eng in ("silicon_m5", "c_m5", "python_m5"):
-        ms = res["engines"][eng]["median_ms"]
-        assert math.isfinite(ms) and ms > 0.0, f"Invalid timing for {eng}: {ms}"
-    assert res["parity"]["max_abs_diff"] <= 1e-10, f"Parity exceeded 1e-10: {res['parity']}"
-    assert res["silicon"]["binary_bytes"] <= 65536
-assert live_res["silicon"] == committed["silicon"], (
-    f"Committed silicon metadata stale: {committed['silicon']} != {live_res['silicon']}"
-)
-print(
-    f"  PASS: live silicon={live_res['engines']['silicon_m5']['median_ms']} ms "
-    f"(committed={committed['engines']['silicon_m5']['median_ms']} ms), "
-    f"max_abs_diff={live_res['parity']['max_abs_diff']}"
-)
-EOF
-
+"$PY" benchmarks/run_benchmarks.py --out "$TMP_RES"
+"$PY" benchmarks/report.py "$TMP_RES"
 echo "ALL 6 GATES PASSED."

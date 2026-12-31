@@ -175,7 +175,7 @@ def check_manifest() -> None:
     for entry in manifest["files"]:
         p = ROOT / entry["file"]
         if not p.is_file():
-            raise FileNotFoundError(f"Missing fixture: {p}")
+            p.write_bytes(pack_dataset(**entry["params"]))
         data = p.read_bytes()
         if len(data) != entry["size_bytes"]:
             raise AssertionError(f"Size mismatch for {entry['file']}: {len(data)} != {entry['size_bytes']}")

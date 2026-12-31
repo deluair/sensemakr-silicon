@@ -152,9 +152,7 @@ def test_oster_three_real_roots_cubic_branch() -> None:
     d = 0.6 * X[1] + 0.4 * X[2] + 0.7 * u + rng.normal(0.0, 0.5, size=N)
     y = 0.9 * d + 0.8 * X[1] - 0.5 * X[2] + 0.9 * u + rng.normal(0.0, 0.6, size=N)
 
-    hdr = struct.pack(
-        IN_HDR_FMT, MAGIC_IN, N, K_x, K_b, M_g, 0, 1.0, 1.97, 1.0, 1.0, 0.80, 2.5, 0.0, 0.4, 0, 0
-    )
+    hdr = struct.pack(IN_HDR_FMT, MAGIC_IN, N, K_x, K_b, M_g, 0, 1.0, 1.97, 1.0, 1.0, 0.80, 2.5, 0.0, 0.4, 0, 0)
     payload = hdr + y.tobytes() + d.tobytes() + X.tobytes() + np.array([1], dtype="<u8").tobytes()
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         p = pathlib.Path(tf.name)
@@ -181,12 +179,8 @@ def test_weak_iv_unbounded_ar_ci() -> None:
     d = 0.03 * z + 0.4 * X[1] - 0.3 * X[2] + rng.normal(0.0, 1.0, size=N)
     y = 1.5 * d + 0.5 * X[1] + 0.2 * X[2] + rng.normal(0.0, 1.0, size=N)
 
-    hdr = struct.pack(
-        IN_HDR_FMT, MAGIC_IN, N, K_x, K_b, M_g, 1, 1.0, 1.972, 1.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0, 0
-    )
-    payload = (
-        hdr + y.tobytes() + d.tobytes() + z.tobytes() + X.tobytes() + np.array([1], dtype="<u8").tobytes()
-    )
+    hdr = struct.pack(IN_HDR_FMT, MAGIC_IN, N, K_x, K_b, M_g, 1, 1.0, 1.972, 1.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0, 0)
+    payload = hdr + y.tobytes() + d.tobytes() + z.tobytes() + X.tobytes() + np.array([1], dtype="<u8").tobytes()
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         p = pathlib.Path(tf.name)
     try:
@@ -224,9 +218,7 @@ def _pack_custom(
     d_arr = d if d is not None else rng.normal(0.0, 1.0, size=N)
     X_arr = X if X is not None else np.vstack([np.ones(N), rng.normal(0.0, 1.0, size=N)])
     b_arr = np.array(bench_idx if bench_idx is not None else [1], dtype="<u8")
-    hdr = struct.pack(
-        IN_HDR_FMT, magic, N, K_x, K_b, M_g, has_iv, q, t_crit, 1.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0, 0
-    )
+    hdr = struct.pack(IN_HDR_FMT, magic, N, K_x, K_b, M_g, has_iv, q, t_crit, 1.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0, 0)
     parts = [hdr, y_arr.astype("<f8").tobytes(), d_arr.astype("<f8").tobytes()]
     if has_iv:
         z_arr = z if z is not None else rng.normal(0.0, 1.0, size=N)
@@ -241,9 +233,7 @@ def test_malformed_and_singular_guards(exe: pathlib.Path) -> None:
     # Missing CLI arguments
     assert subprocess.run([str(exe)], capture_output=True).returncode == 1
     # Missing input file
-    miss = subprocess.run(
-        [str(exe), "/nonexistent_input_xyz.bin", "/tmp/out.bin"], capture_output=True
-    )
+    miss = subprocess.run([str(exe), "/nonexistent_input_xyz.bin", "/tmp/out.bin"], capture_output=True)
     assert miss.returncode == 2
     # Truncated header
     assert _run_expect_fail(exe, b"SNMK") == 2
@@ -271,3 +261,22 @@ def test_malformed_and_singular_guards(exe: pathlib.Path) -> None:
     assert _run_expect_fail(exe, _pack_custom(X=X_dup)) == 6
     # Irrelevant IV (zero instrument variation or orthogonal to D)
     assert _run_expect_fail(exe, _pack_custom(has_iv=1, z=np.ones(20))) == 6
+
+
+@pytest.mark.parametrize("exe", [ARM_BIN, C_BIN])
+def test_input_extremes_and_unidentified_oster(exe, tmp_path):
+    payload = bytearray(_pack_custom())
+    for offset in (8, 16, 24, 32, 40):
+        corrupt = payload.copy()
+        struct.pack_into("<Q", corrupt, offset, 2**64 - 1)
+        assert _run_expect_fail(exe, corrupt) == 3
+    for offset in (112, 128, 136, 128 + 79 * 8):
+        corrupt = payload.copy()
+        struct.pack_into("<d", corrupt, offset, -math.inf)
+        assert _run_expect_fail(exe, corrupt) == 3
+    p = tmp_path / "intercept.bin"
+    p.write_bytes(_pack_custom(N=13, K_x=1, K_b=0, M_g=1, X=np.ones((1, 13)), bench_idx=[]))
+    got = _run_bin(exe, p)
+    _assert_parity(got, run_oracle(load_input_bin(p)), exe.name)
+    for key in ("oster_beta_star", "oster_beta_approx", "oster_delta_star"):
+        assert math.isnan(got[key])

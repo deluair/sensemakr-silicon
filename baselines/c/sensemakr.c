@@ -35,7 +35,7 @@ typedef struct {
     double oster_delta;
     double tau0;
     double grid_max_r2;
-    uint64_t reserved0;
+    double ar_crit;
     uint64_t reserved1;
 } InHeader;
 
@@ -157,8 +157,12 @@ static int invert_matrix(int p, const double *A, double *inv) {
 
 static inline double rv_from_f(double f_val) {
     if (f_val <= 0.0) return 0.0;
-    double f2 = f_val * f_val;
-    return 0.5 * (sqrt(f2 * f2 + 4.0 * f2) - f2);
+    return 2 * f_val / (sqrt(4 + f_val*f_val) + f_val);
+}
+
+static inline double rv_alpha(double f, double c) {
+    if (f > c && f*c > 1) return (f*f-c*c)/(1+f*f);
+    return rv_from_f(f-c);
 }
 
 static inline double eval_cubic(double c3, double c2, double c1, double c0, double b) {
@@ -201,17 +205,17 @@ static double solve_oster_cubic(
                 - tau_x * (sigma_y2 * delta_r + sigma_d2 * delta_beta * delta_beta);
     double c0 = delta * sigma_d2 * delta_beta * sigma_y2 * delta_max;
 
+    int remaining = 2048;
     double scale = fabs(c2) + fabs(c1) + fabs(c0) + 1.0;
     if (fabs(c3) <= 1e-14 * scale) {
         if (fabs(c2) <= 1e-14 * (fabs(c1) + fabs(c0) + 1.0)) {
-            return (fabs(c1) > 0.0) ? (-c0 / c1) : 0.0;
+            return (fabs(c1) > 0.0) ? (-c0 / c1) : NAN;
         }
         double disc = c1 * c1 - 4.0 * c2 * c0;
-        if (disc < 0.0) return 0.0;
+        if (disc < 0.0) return NAN;
         double sd = sqrt(disc);
-        double r1 = (-c1 - sd) / (2.0 * c2);
-        double r2 = (-c1 + sd) / (2.0 * c2);
-        return (fabs(r1) <= fabs(r2)) ? r1 : r2;
+        double denom = c1 + copysign(sd, c1);
+        return denom ? -2*c0/denom : 0;
     }
 
     /* Normalize so c3 > 0 */
@@ -237,6 +241,7 @@ static double solve_oster_cubic(
             hi = 0.0;
             lo = -step;
             while (eval_cubic(c3, c2, c1, c0, lo) > 0.0) {
+                if (--remaining == 0) return NAN;
                 hi = lo;
                 lo *= 2.0;
             }
@@ -244,6 +249,7 @@ static double solve_oster_cubic(
             lo = 0.0;
             hi = step;
             while (eval_cubic(c3, c2, c1, c0, hi) < 0.0) {
+                if (--remaining == 0) return NAN;
                 lo = hi;
                 hi *= 2.0;
             }
@@ -261,6 +267,7 @@ static double solve_oster_cubic(
     if (f1 >= 0.0) {
         double lo = r1 - 1.0;
         while (eval_cubic(c3, c2, c1, c0, lo) > 0.0) {
+            if (--remaining == 0) return NAN;
             lo = r1 - 2.0 * (r1 - lo);
         }
         roots[n_roots++] = bisect_cubic(c3, c2, c1, c0, lo, r1);
@@ -273,12 +280,13 @@ static double solve_oster_cubic(
     if (f2 <= 0.0) {
         double hi = r2 + 1.0;
         while (eval_cubic(c3, c2, c1, c0, hi) < 0.0) {
+            if (--remaining == 0) return NAN;
             hi = r2 + 2.0 * (hi - r2);
         }
         roots[n_roots++] = bisect_cubic(c3, c2, c1, c0, r2, hi);
     }
 
-    if (n_roots == 0) return 0.0;
+    if (n_roots == 0) return NAN;
     double best = roots[0];
     for (int i = 1; i < n_roots; i++) {
         if (fabs(roots[i]) < fabs(best)) best = roots[i];
@@ -332,7 +340,7 @@ int main(int argc, char **argv) {
     uint64_t M_g = hdr->M_g;
     uint64_t has_iv = hdr->has_iv;
 
-    if (K_x == 0 || K_x > MAX_KX || N < K_x + 3 || has_iv > 1 || K_b > K_x || M_g == 0 || M_g > MAX_MG) {
+    if (K_x == 0 || K_x > MAX_KX || N >= (1ULL << 55) || N < K_x + 3 || has_iv > 1 || K_b > K_x || M_g == 0 || M_g > MAX_MG) {
         munmap(mapped, fsize);
         return 3;
     }
@@ -345,7 +353,7 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    if (!isfinite(hdr->q) || hdr->q <= 0.0 || hdr->q > 1.0 ||
+    if (!isfinite(hdr->q) || hdr->q <= 0.0 || !isfinite(hdr->ar_crit) || hdr->ar_crit < 0.0 ||
         !isfinite(hdr->t_crit) || hdr->t_crit < 0.0 ||
         !isfinite(hdr->kd) || hdr->kd < 0.0 ||
         !isfinite(hdr->ky) || hdr->ky < 0.0 ||
@@ -417,8 +425,13 @@ int main(int argc, char **argv) {
         for (uint64_t b = a; b < P_all; b++) {
             const double *cb = cols[b];
             double acc = 0.0;
-            for (uint64_t i = 0; i < N; i++) {
-                acc += ca[i] * cb[i];
+            /* Enable native SIMD reduction without disabling NaN checks. */
+            for (uint64_t start = 0; start < N; start += 1024) {
+                uint64_t end = start + 1024 < N ? start + 1024 : N;
+                double sum = 0;
+                #pragma clang loop vectorize(enable) interleave_count(4)
+                for (uint64_t i = start; i < end; i++) sum += ca[i] * cb[i];
+                acc += sum;
             }
             G[a][b] = acc;
             G[b][a] = acc;
@@ -487,15 +500,14 @@ int main(int argc, char **argv) {
         munmap(mapped, fsize);
         return 6;
     }
-    double r2_dx = 1.0 - rss_dx / tss_d;
+    double r2_dx = K_x == 1 ? 0.0 : 1.0 - rss_dx / tss_d;
 
     /* 5. Cinelli & Hazlett (2020) OLS Sensitivity */
     double f_val = fabs(ols_t) / sqrt(dof_f);
     double f_q = hdr->q * f_val;
     double f_crit = hdr->t_crit / sqrt(dof_f - 1.0);
-    double f_qa = f_q - f_crit;
     double rv_q = rv_from_f(f_q);
-    double rv_qa = (f_qa > 0.0) ? rv_from_f(f_qa) : 0.0;
+    double rv_qa = rv_alpha(f_q, f_crit);
     double extreme_r2dz = (f_q * f_q) / (1.0 + f_q * f_q);
 
     /* 6. Oster (2019 JBES) Bridge */
@@ -506,8 +518,8 @@ int main(int argc, char **argv) {
     double delta_beta = beta_short - ols_est;
     double delta_r = r2_full - r2_short;
     double delta_max = rmax_eff - r2_full;
-    double oster_beta_approx = ols_est - hdr->oster_delta * delta_beta * (delta_max / delta_r);
-    double b_star = solve_oster_cubic(
+    double oster_beta_approx = delta_r <= 1e-14 ? NAN : ols_est - hdr->oster_delta * delta_beta * (delta_max / delta_r);
+    double b_star = delta_r <= 1e-14 ? NAN : solve_oster_cubic(
         sigma_y2, sigma_d2, tau_x, delta_beta, delta_r, delta_max, hdr->oster_delta
     );
     double oster_beta_star = ols_est - b_star;
@@ -516,7 +528,7 @@ int main(int argc, char **argv) {
                                   - b_t * b_t * tau_x);
     double den_d = (sigma_d2 * delta_beta + (sigma_d2 - tau_x) * b_t)
                    * (sigma_y2 * delta_max + b_t * b_t * tau_x);
-    double oster_delta_star = (fabs(den_d) > 0.0) ? (num_d / den_d) : 0.0;
+    double oster_delta_star = (delta_r > 1e-14 && fabs(den_d) > 0.0) ? (num_d / den_d) : NAN;
 
     /* 7. Benchmark covariates */
     double sign_tau = (ols_est >= 0.0) ? 1.0 : -1.0;
@@ -546,7 +558,7 @@ int main(int argc, char **argv) {
         double inf_bf = sqrt(inf_r2yz * inf_r2dz / (1.0 - inf_r2dz));
         double inf_est = ols_est - sign_tau * (bias_scale * inf_bf);
         double inf_se = se_scale_adj * sqrt((1.0 - inf_r2yz) / (1.0 - inf_r2dz));
-        double inf_t = (inf_se > 0.0) ? ((inf_est - hdr->tau0) / inf_se) : 0.0;
+        double inf_t = (inf_se > 0.0) ? ((inf_est - hdr->tau0) / inf_se) : NAN;
 
         double frm_r2dz = fmin(hdr->kd * r2_dx_j / (1.0 - r2_dx_j), 1.0 - 1e-12);
         double b2 = fmin(hdr->kd * r2_dx_j, 1.0 - 1e-12);
@@ -558,7 +570,7 @@ int main(int argc, char **argv) {
         double frm_bf = sqrt(frm_r2yz * frm_r2dz / (1.0 - frm_r2dz));
         double frm_est = ols_est - sign_tau * (bias_scale * frm_bf);
         double frm_se = se_scale_adj * sqrt((1.0 - frm_r2yz) / (1.0 - frm_r2dz));
-        double frm_t = (frm_se > 0.0) ? ((frm_est - hdr->tau0) / frm_se) : 0.0;
+        double frm_t = (frm_se > 0.0) ? ((frm_est - hdr->tau0) / frm_se) : NAN;
 
         double *row = bench_out + b * 10;
         row[0] = r2_dx_j;
@@ -689,10 +701,10 @@ int main(int argc, char **argv) {
         double iv_se = sqrt(rss_iv / dof_f) * sqrt(S_WW) / fabs(S_DW);
 
         double se0 = sqrt(rss0 / (dof_f * S_WW));
-        double t_ar0 = g0 / se0;
-        double f_ar = fabs(t_ar0) / sqrt(dof_f);
-        double fq_ar = hdr->q * f_ar;
-        double fqa_ar = fq_ar - f_crit;
+        double h = (1-hdr->q)*iv_est;
+        double phi = S_YW-h*S_DW;
+        double f_ar = fabs(phi)/sqrt((S_YY-2*h*S_YD+h*h*S_DD)*S_WW-phi*phi);
+        double fq_ar = fmin(f_ar, fabs(t_fs)/sqrt(dof_f));
 
         out_hdr.iv_est = iv_est;
         out_hdr.iv_se = iv_se;
@@ -700,7 +712,7 @@ int main(int argc, char **argv) {
         out_hdr.iv_rf_est = gamma_hat;
         out_hdr.iv_rf_t = t_rf;
         out_hdr.iv_rv_q = rv_from_f(fq_ar);
-        out_hdr.iv_rv_qa = (fqa_ar > 0.0) ? rv_from_f(fqa_ar) : 0.0;
+        out_hdr.iv_rv_qa = rv_alpha(fq_ar, f_crit);
         out_hdr.iv_ext_r2wx = (fq_ar * fq_ar) / (1.0 + fq_ar * fq_ar);
 
         double dw2_w = (S_DW * S_DW) / S_WW;
@@ -708,7 +720,7 @@ int main(int argc, char **argv) {
         double q_num = dw2_w * rss_iv;
         double q_det = S_DD * S_YY - S_YD * S_YD;
 
-        double c_ci = hdr->t_crit / sqrt(dof_f);
+        double c_ci = (hdr->ar_crit ? hdr->ar_crit : hdr->t_crit) / sqrt(dof_f);
         double c2 = c_ci * c_ci;
         double A_ci = (1.0 + c2) * dw2_w - c2 * S_DD;
         double H_ci = (1.0 + c2) * ywdw_w - c2 * S_YD;
@@ -810,7 +822,5 @@ int main(int argc, char **argv) {
     munmap(mapped, fsize);
 
     if (err != 0) return 5;
-    printf("OLS_EST=%.9f RV_Q=%.9f IV_EST=%.9f OSTER_BETA=%.9f\n",
-           out_hdr.ols_est, out_hdr.rv_q, out_hdr.iv_est, out_hdr.oster_beta_star);
     return 0;
 }

@@ -30,9 +30,7 @@ from silicon.runtime_helpers import (
     emit_exit,
     emit_mmap_anon,
     emit_open_lseek_mmap_ro_subroutine,
-    emit_print_f64_subroutine,
     emit_write_file_subroutine,
-    emit_write_literal,
 )
 
 MAGIC_IN = struct.unpack("<Q", b"SNMK0001")[0]
@@ -243,15 +241,33 @@ def _emit_sub_rv_from_f(asm: Arm64Asm) -> None:
     asm.ldr_d_lit(0, "k_zero")
     asm.ret()
     asm.label("_rv_pos")
-    asm.fmul_d(1, 0, 0)  # d1 = f^2
-    asm.fmul_d(2, 1, 1)  # d2 = f^4
-    asm.ldr_d_lit(3, "k_four")
-    asm.fmadd_d(2, 3, 1, 2)  # d2 = f^4 + 4*f^2
-    asm.fsqrt_d(2, 2)
-    asm.fsub_d(2, 2, 1)
-    asm.ldr_d_lit(3, "k_half")
-    asm.fmul_d(0, 2, 3)
+    # Rationalized form avoids subtracting nearly equal squares.
+    asm.fmul_d(1, 0, 0)
+    asm.ldr_d_lit(2, "k_four")
+    asm.fadd_d(1, 1, 2)
+    asm.fsqrt_d(1, 1)
+    asm.fadd_d(1, 1, 0)
+    asm.fadd_d(0, 0, 0)
+    asm.fdiv_d(0, 0, 1)
     asm.ret()
+
+
+def _rv_alpha(asm: Arm64Asm, f: int, crit: int) -> None:
+    """Nonbinding solution if f > crit and f * crit > 1."""
+    label = f"_bind_{asm.pc_offset}"
+    asm.fsub_d(0, f, crit)
+    asm.bl("_rv_from_f")
+    asm.fcmp_d(f, crit)
+    asm.b_cond("le", label)
+    asm.fmul_d(1, f, crit)
+    asm.ldr_d_lit(2, "k_one")
+    asm.fcmp_d(1, 2)
+    asm.b_cond("le", label)
+    asm.fmul_d(1, f, f)
+    asm.fadd_d(2, 1, 2)
+    asm.fmsub_d(1, crit, crit, 1)
+    asm.fdiv_d(0, 1, 2)
+    asm.label(label)
 
 
 def _emit_sub_invert_matrix(asm: Arm64Asm) -> None:
@@ -453,7 +469,7 @@ def _emit_sub_eval_and_bisect_cubic(asm: Arm64Asm) -> None:
     """Emit `_eval_cubic` and `_bisect_cubic` + `_solve_oster_cubic`.
 
     `_eval_cubic`: D0=c3, D1=c2, D2=c1, D3=c0, D4=b -> D5=f(b). Preserves D0..D4.
-    `_bisect_cubic`: D0..D3=c3..c0, D6=lo, D7=hi -> D0=root. Preserves D0..D3! Wait: uses D8..D11!
+    `_bisect_cubic`: D8..D11=c3..c0, D6=lo, D7=hi -> D0=root.
     `_solve_oster_cubic`: reads Oster params from STATE, returns D0 = b_star.
     """
     asm.label("_eval_cubic")
@@ -600,7 +616,7 @@ def _emit_sub_eval_and_bisect_cubic(asm: Arm64Asm) -> None:
     asm.b_cond("gt", "_ost_quad")
     asm.fcmp_d_zero(10)
     asm.b_cond("ne", "_ost_lin")
-    asm.ldr_d_lit(0, "k_zero")
+    asm.ldr_d_lit(0, "k_qnan_u64")
     asm.b("_ost_ret")
     asm.label("_ost_lin")
     asm.fneg_d(0, 11)
@@ -614,25 +630,21 @@ def _emit_sub_eval_and_bisect_cubic(asm: Arm64Asm) -> None:
     asm.fmsub_d(0, 1, 2, 0)  # disc = c1^2 - 4*c2*c0
     asm.fcmp_d_zero(0)
     asm.b_cond("ge", "_ost_quad_ok")
-    asm.ldr_d_lit(0, "k_zero")
+    asm.ldr_d_lit(0, "k_qnan_u64")
     asm.b("_ost_ret")
     asm.label("_ost_quad_ok")
     asm.fsqrt_d(0, 0)
-    asm.fneg_d(1, 10)
-    asm.ldr_d_lit(2, "k_two")
-    asm.fmul_d(2, 2, 9)  # 2*c2
-    asm.fsub_d(3, 1, 0)
-    asm.fdiv_d(3, 3, 2)  # r1
-    asm.fadd_d(4, 1, 0)
-    asm.fdiv_d(4, 4, 2)  # r2
-    asm.fabs_d(5, 3)
-    asm.fabs_d(6, 4)
-    asm.fcmp_d(5, 6)
-    asm.b_cond("le", "_ost_q_r1")
-    asm.fmov_d(0, 4)
-    asm.b("_ost_ret")
-    asm.label("_ost_q_r1")
-    asm.fmov_d(0, 3)
+    # Smaller root via Vieta avoids cancellation.
+    asm.fcmp_d_zero(10)
+    asm.b_cond("ge", "_ost_sd")
+    asm.fneg_d(0, 0)
+    asm.label("_ost_sd")
+    asm.fadd_d(0, 10, 0)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("eq", "_ost_ret")
+    asm.fadd_d(1, 11, 11)
+    asm.fneg_d(1, 1)
+    asm.fdiv_d(0, 1, 0)
     asm.b("_ost_ret")
 
     # Full cubic: normalize so c3 > 0
@@ -669,7 +681,10 @@ def _emit_sub_eval_and_bisect_cubic(asm: Arm64Asm) -> None:
     # f(0) < 0: step right
     asm.ldr_d_lit(6, "k_zero")
     asm.ldr_d_lit(7, "k_one")
+    asm.movz(12, 1024)
     asm.label("_ost_u_r_loop")
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("eq", "_ost_invalid")
     asm.fmov_d(4, 7)
     asm.bl("_eval_cubic")
     asm.fcmp_d_zero(5)
@@ -681,7 +696,10 @@ def _emit_sub_eval_and_bisect_cubic(asm: Arm64Asm) -> None:
     asm.ldr_d_lit(7, "k_zero")
     asm.ldr_d_lit(6, "k_one")
     asm.fneg_d(6, 6)
+    asm.movz(12, 1024)
     asm.label("_ost_u_l_loop")
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("eq", "_ost_invalid")
     asm.fmov_d(4, 6)
     asm.bl("_eval_cubic")
     asm.fcmp_d_zero(5)
@@ -725,7 +743,10 @@ def _emit_sub_eval_and_bisect_cubic(asm: Arm64Asm) -> None:
     asm.fcmp_d_zero(16)
     asm.b_cond("lt", "_ost_int2")
     asm.fsub_d(6, 14, 18)  # lo = r1 - 1
+    asm.movz(12, 1024)
     asm.label("_ost_int1_grow")
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("eq", "_ost_invalid")
     asm.fmov_d(0, 8)
     asm.fmov_d(1, 9)
     asm.fmov_d(2, 10)
@@ -759,7 +780,10 @@ def _emit_sub_eval_and_bisect_cubic(asm: Arm64Asm) -> None:
     asm.fcmp_d_zero(17)
     asm.b_cond("gt", "_ost_pick_root")
     asm.fadd_d(7, 15, 18)  # hi = r2 + 1
+    asm.movz(12, 1024)
     asm.label("_ost_int3_grow")
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("eq", "_ost_invalid")
     asm.fmov_d(0, 8)
     asm.fmov_d(1, 9)
     asm.fmov_d(2, 10)
@@ -779,7 +803,8 @@ def _emit_sub_eval_and_bisect_cubic(asm: Arm64Asm) -> None:
 
     asm.label("_ost_pick_root")
     asm.cbnz(10, "_ost_pick_loop_init")
-    asm.ldr_d_lit(0, "k_zero")
+    asm.label("_ost_invalid")
+    asm.ldr_d_lit(0, "k_qnan_u64")
     asm.b("_ost_ret")
     asm.label("_ost_pick_loop_init")
     asm.ldr_d(0, SP, 0)
@@ -844,7 +869,7 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     emit_exit(asm, 3)
     asm.label("_kx_nz")
     asm.cmp_imm(10, MAX_KX)
-    asm.b_cond("le", "_kx_ok")
+    asm.b_cond("ls", "_kx_ok")
     emit_exit(asm, 3)
     asm.label("_kx_ok")
     asm.add_imm(14, 10, 3)
@@ -852,6 +877,11 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.b_cond("hs", "_n_ok")
     emit_exit(asm, 3)
     asm.label("_n_ok")
+    # Leave room for 35 columns and header without u64 wraparound.
+    asm.lsr_imm(14, 9, 55)
+    asm.cbz(14, "_size_safe")
+    emit_exit(asm, 3)
+    asm.label("_size_safe")
     asm.cmp_imm(13, 1)
     asm.b_cond("ls", "_iv_ok")
     emit_exit(asm, 3)
@@ -938,10 +968,6 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.b_cond("gt", "_q_gt0")
     emit_exit(asm, 3)
     asm.label("_q_gt0")
-    asm.fcmp_d(0, 17)
-    asm.b_cond("le", "_q_ok")
-    emit_exit(asm, 3)
-    asm.label("_q_ok")
     asm.str_d(0, STATE, WS_Q)
 
     asm.ldr_d(0, 20, IN_TCRIT)
@@ -951,6 +977,12 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     emit_exit(asm, 3)
     asm.label("_tc_ok")
     asm.str_d(0, STATE, WS_TCRIT)
+    asm.ldr_d(0, 20, 112)  # optional AR critical value
+    _check_finite_d(asm, 0, 9, 3)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("ge", "_ar_tc_ok")
+    emit_exit(asm, 3)
+    asm.label("_ar_tc_ok")
 
     asm.ldr_d(0, 20, IN_KD)
     _check_finite_d(asm, 0, 9, 3)
@@ -1035,6 +1067,27 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.label("_finite_data_chk")
     asm.add_imm(9, 20, IN_HDR_SIZE)
     asm.mul(10, 14, 24)  # P_all * N
+    # FMAX propagates NaNs. Four independent lanes of absolute maxima
+    # catch either infinity too, with one exponent check per bulk scan.
+    asm.lsr_imm(11, 10, 3)
+    asm.cbz(11, "_fin_scalar")
+    for reg in range(4):
+        asm.movi_2d_zero(reg)
+    asm.label("_fin_bulk")
+    asm.ldp_q_post(4, 5, 9, 32)
+    asm.ldp_q_post(6, 7, 9, 32)
+    for reg in range(4):
+        asm.fabs_2d(reg+4, reg+4)
+        asm.fmax_2d(reg, reg, reg+4)
+    asm.subs_imm(11, 11, 1)
+    asm.b_cond("ne", "_fin_bulk")
+    asm.fmax_2d(0, 0, 1)
+    asm.fmax_2d(2, 2, 3)
+    asm.fmax_2d(0, 0, 2)
+    asm.fmaxp_d(0, 0)
+    _check_finite_d(asm, 0, 12, 3)
+    asm.ubfx(10, 10, 0, 3)
+    asm.label("_fin_scalar")
     asm.mov_imm64(11, 0x7FF)
     asm.label("_fin_data_loop")
     asm.cbz(10, "_compute_start")
@@ -1079,7 +1132,6 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.label("_m1_tail")
     asm.faddp_d(0, 0)
     asm.faddp_d(1, 1)
-    asm.and_reg(11, 22, 22)  # Check N & 1 via tbz! Wait: use tbz!
     asm.tbz(22, 0, "_m1_done")
     asm.ldr_d(2, 9, 0)
     asm.ldr_d(3, 10, 0)
@@ -1159,65 +1211,66 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.label("_gram_b_loop")
     asm.cmp(27, 23)
     asm.b_cond("ge", "_gram_a_next")
-    asm.ldr_reg_lsl3(28, 24, 27)  # ptr_b
-
-    # 4x unrolled 128-bit NEON dot product (8 doubles/iter)
-    asm.movi_2d_zero(0)
-    asm.movi_2d_zero(1)
-    asm.movi_2d_zero(2)
-    asm.movi_2d_zero(3)
-
-    asm.mov(9, 21)
-    asm.mov(10, 28)
-    asm.lsr_imm(11, 22, 3)  # N // 8
-    asm.cbz(11, "_gram_vec2")
-    asm.label("_gram_vec8_loop")
-    asm.ldr_q_post(4, 9, 16)
-    asm.ldr_q_post(5, 9, 16)
-    asm.ldr_q_post(6, 9, 16)
-    asm.ldr_q_post(7, 9, 16)
-    asm.ldr_q_post(16, 10, 16)
-    asm.ldr_q_post(17, 10, 16)
-    asm.ldr_q_post(18, 10, 16)
-    asm.ldr_q_post(19, 10, 16)
-    asm.fmla_2d(0, 4, 16)
-    asm.fmla_2d(1, 5, 17)
-    asm.fmla_2d(2, 6, 18)
-    asm.fmla_2d(3, 7, 19)
-    asm.subs_imm(11, 11, 1)
-    asm.b_cond("ne", "_gram_vec8_loop")
-
-    asm.fadd_2d(0, 0, 1)
-    asm.fadd_2d(2, 2, 3)
-    asm.fadd_2d(0, 0, 2)
-
-    asm.label("_gram_vec2")
-    asm.ubfx(11, 22, 1, 2)  # (N >> 1) & 3 (remaining pairs 0..3)
-    asm.cbz(11, "_gram_reduce")
-    asm.label("_gram_vec2_loop")
-    asm.ldr_q_post(4, 9, 16)
-    asm.ldr_q_post(16, 10, 16)
-    asm.fmla_2d(0, 4, 16)
-    asm.subs_imm(11, 11, 1)
-    asm.b_cond("ne", "_gram_vec2_loop")
-
-    asm.label("_gram_reduce")
-    asm.faddp_d(0, 0)
-    asm.tbz(22, 0, "_gram_store")
-    asm.ldr_d(4, 9, 0)
-    asm.ldr_d(16, 10, 0)
-    asm.fmadd_d(0, 4, 16, 0)
-
-    asm.label("_gram_store")
-    asm.mul(12, 20, 26)
-    asm.add(12, 12, 27)
-    asm.str_d_reg_lsl3(0, 25, 12)
-    asm.mul(13, 27, 26)
-    asm.add(13, 13, 20)
-    asm.str_d_reg_lsl3(0, 25, 13)
-
-    asm.add_imm(27, 27, 1)
-    asm.b("_gram_b_loop")
+    # Share each A vector across four B columns. v0..15 hold four
+    # independent partial sums per output, v16..23 stream paired loads.
+    asm.sub(12, 23, 27)
+    asm.cmp_imm(12, 4)
+    asm.b_cond("lo", "_gram_single")
+    for width in (4, 1):
+        tag = f"_dot{width}"
+        if width == 1:
+            asm.label("_gram_single")
+        asm.mov(9, 21)
+        for j in range(width):
+            asm.add_imm(15, 27, j)
+            asm.ldr_reg_lsl3(10+j, 24, 15)
+            for k in range(4):
+                asm.movi_2d_zero(4*j+k)
+        asm.lsr_imm(14, 22, 3)
+        asm.cbz(14, tag+"_tail")
+        asm.label(tag+"_bulk")
+        for k in (0, 2):
+            asm.ldp_q_post(16, 17, 9, 32)
+            for j in range(width):
+                b = 18 + 2*j
+                asm.ldp_q_post(b, b+1, 10+j, 32)
+                asm.fmla_2d(4*j+k, 16, b)
+                asm.fmla_2d(4*j+k+1, 17, b+1)
+        asm.subs_imm(14, 14, 1)
+        asm.b_cond("ne", tag+"_bulk")
+        for j in range(width):
+            a = j*4
+            asm.fadd_2d(a, a, a+1)
+            asm.fadd_2d(a+2, a+2, a+3)
+            asm.fadd_2d(a, a, a+2)
+        asm.label(tag+"_tail")
+        asm.ubfx(14, 22, 1, 2)
+        asm.cbz(14, tag+"_reduce")
+        asm.label(tag+"_pairs")
+        asm.ldr_q_post(16, 9, 16)
+        for j in range(width):
+            asm.ldr_q_post(17, 10+j, 16)
+            asm.fmla_2d(4*j, 16, 17)
+        asm.subs_imm(14, 14, 1)
+        asm.b_cond("ne", tag+"_pairs")
+        asm.label(tag+"_reduce")
+        for j in range(width):
+            asm.faddp_d(j*4, j*4)
+        asm.tbz(22, 0, tag+"_store")
+        asm.ldr_d(16, 9, 0)
+        for j in range(width):
+            asm.ldr_d(17, 10+j, 0)
+            asm.fmadd_d(j*4, 16, 17, j*4)
+        asm.label(tag+"_store")
+        for j in range(width):
+            asm.mul(12, 20, 26)
+            asm.add(12, 12, 27)
+            asm.str_d_reg_lsl3(j*4, 25, 12)
+            asm.mul(13, 27, 26)
+            asm.add(13, 13, 20)
+            asm.str_d_reg_lsl3(j*4, 25, 13)
+            asm.add_imm(27, 27, 1)
+        asm.b("_gram_b_loop")
 
     asm.label("_gram_a_next")
     asm.add_imm(20, 20, 1)
@@ -1322,7 +1375,6 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.label("_rss_ols_ok")
     asm.str_d(4, STATE, WS_RSS_OLS)
 
-    # Now build XtX into OFF_AUG temporarily? Wait: _invert_matrix uses OFF_AUG!
     # Put XtX at STATE + 0xD000 (above AUG = 0x8000..0xC410, before OFF_OUT_BUF = 0x10000).
     OFF_TMP_XTX = 0xD000  # 8192 bytes -> 0xD000..0xF000 (< 0x10000!)
     _ws_addr(asm, 24, OFF_TMP_XTX)
@@ -1425,6 +1477,11 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.ldr_d(1, STATE, WS_TSS_D)
     asm.fdiv_d(2, 4, 1)  # rss_dx / tss_d
     asm.fsub_d(2, 24, 2)
+    asm.ldr(9, STATE, WS_KX)
+    asm.cmp_imm(9, 1)
+    asm.b_cond("ne", "_dx_store")
+    asm.ldr_d_lit(2, "k_zero")  # intercept-only regression
+    asm.label("_dx_store")
     asm.str_d(2, STATE, WS_R2_DX)
 
     # f_val = |ols_t| / sqrt(dof), f_q = q * f_val, f_crit = t_crit / sqrt(dof - 1)
@@ -1442,8 +1499,7 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.bl("_rv_from_f")
     asm.str_d(0, STATE, WS_RV_Q)
 
-    asm.fsub_d(0, 27, 28)
-    asm.bl("_rv_from_f")
+    _rv_alpha(asm, 27, 28)
     asm.str_d(0, STATE, WS_RV_QA)
 
     asm.fmul_d(0, 27, 27)
@@ -1476,6 +1532,18 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.label("_rmax_ok")
     asm.str_d(0, STATE, WS_OSTER_RMAX_EFF)
 
+    # The stability ratio is unidentified without incremental fit.
+    asm.ldr_d(1, STATE, WS_R2_FULL)
+    asm.ldr_d(2, STATE, WS_R2_SHORT)
+    asm.fsub_d(1, 1, 2)
+    asm.ldr_d_lit(2, "k_eps_piv")
+    asm.fcmp_d(1, 2)
+    asm.b_cond("gt", "_oster_identified")
+    asm.ldr_d_lit(0, "k_qnan_u64")
+    asm.str_d(0, STATE, WS_OSTER_BETA_STAR)
+    asm.str_d(0, STATE, WS_OSTER_BETA_APPROX)
+    asm.b("_dstar_st")
+    asm.label("_oster_identified")
     asm.bl("_solve_oster_cubic")
     asm.ldr_d(1, STATE, WS_OLS_EST)
     asm.fsub_d(0, 1, 0)
@@ -1530,7 +1598,7 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.fmul_d(4, 4, 5)  # den_d
     asm.fcmp_d_zero(4)
     asm.b_cond("ne", "_dstar_div")
-    asm.ldr_d_lit(0, "k_zero")
+    asm.ldr_d_lit(0, "k_qnan_u64")
     asm.b("_dstar_st")
     asm.label("_dstar_div")
     asm.fdiv_d(0, 2, 4)
@@ -1618,7 +1686,7 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.fmul_d(0, 5, 0)  # inf_se
     asm.fcmp_d_zero(0)
     asm.b_cond("gt", "_b_inft_div")
-    asm.ldr_d_lit(29, "k_zero")
+    asm.ldr_d_lit(29, "k_qnan_u64")
     asm.b("_b_frm")
     asm.label("_b_inft_div")
     asm.ldr_d(6, STATE, WS_TAU0)
@@ -1668,7 +1736,7 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.fmul_d(0, 5, 0)
     asm.fcmp_d_zero(0)
     asm.b_cond("gt", "_b_frmt_div")
-    asm.ldr_d_lit(9, "k_zero")
+    asm.ldr_d_lit(9, "k_qnan_u64")
     asm.b("_b_store")
     asm.label("_b_frmt_div")
     asm.ldr_d(6, STATE, WS_TAU0)
@@ -1715,6 +1783,25 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.dup_2d_elem0(21, 0)  # v21 = tau0
     asm.ldr_q_lit(22, "v_two")  # v22 = [2.0, 2.0]
 
+    # Reuse the retired inversion scratch. Cache sqrt(y), sqrt(1-y)
+    # once per pair for both surfaces, keeping the odd tail scalar.
+    _ws_addr(asm, 12, OFF_AUG)
+    asm.mov(11, 12)
+    asm.lsr_imm(10, 22, 1)
+    asm.cbz(10, "_axis_done")
+    asm.ldr_q_lit(25, "v_step_idx")
+    asm.label("_axis")
+    asm.fmul_2d(0, 25, 16)
+    asm.fsub_2d(1, 17, 0)
+    asm.fsqrt_2d(0, 0)
+    asm.fsqrt_2d(1, 1)
+    asm.str_q_post(0, 11, 16)
+    asm.str_q_post(1, 11, 16)
+    asm.fadd_2d(25, 25, 22)
+    asm.subs_imm(10, 10, 1)
+    asm.b_cond("ne", "_axis")
+    asm.label("_axis_done")
+
     asm.movz(9, 0)  # i = 0
     asm.label("_og_i")
     asm.cmp(9, 22)
@@ -1729,19 +1816,20 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.dup_2d_elem0(23, 0)  # v23 = r2d_inv
     asm.dup_2d_elem0(24, 2)  # v24 = inv_1mr2d
 
+    asm.fsqrt_d(5, 0)
+    asm.fsqrt_d(6, 2)
+    asm.dup_2d_elem0(5, 5)
+    asm.dup_2d_elem0(6, 6)
+    asm.mov(11, 12)
     asm.ldr_q_lit(25, "v_step_idx")  # v25 = [0.0, 1.0]
     asm.lsr_imm(10, 22, 1)  # M_g // 2
     asm.cbz(10, "_og_j_tail")
     asm.label("_og_j_vec")
-    asm.fmul_2d(0, 25, 16)  # v0 = r2y
-    asm.fmul_2d(1, 0, 23)  # r2y * r2d / (1 - r2d)
-    asm.fsqrt_2d(1, 1)  # bf
-    asm.movi_2d_zero(2)
-    asm.fadd_2d(2, 18, 2)
-    asm.fmls_2d(2, 19, 1)  # est = ols_est - sign_tau*bias_scale*bf
-    asm.fsub_2d(3, 17, 0)  # 1 - r2y
-    asm.fmul_2d(3, 3, 24)
-    asm.fsqrt_2d(3, 3)
+    asm.ldp_q_post(1, 3, 11, 32)
+    asm.fmul_2d(1, 1, 5)
+    asm.orr_v16b(2, 18, 18)
+    asm.fmls_2d(2, 19, 1)
+    asm.fmul_2d(3, 3, 6)
     asm.fmul_2d(3, 20, 3)  # se
     asm.fsub_2d(4, 2, 21)
     asm.fdiv_2d(4, 4, 3)  # t = (est - tau0) / se
@@ -1940,17 +2028,31 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
 
     # iv_rv_q, iv_rv_qa, iv_ext_r2wx
     asm.fsqrt_d(6, 31)  # sqrt(dof)
-    asm.fabs_d(0, 5)
-    asm.fdiv_d(0, 0, 6)
+    # IV RV uses the AR regression at (1-q)*IV, capped by first-stage RV.
+    # The separately requested tau0 still defines the AR contour.
     asm.ldr_d(7, STATE, WS_Q)
-    asm.fmul_d(8, 7, 0)  # fq_ar
+    asm.ldr_d_lit(8, "k_one")
+    asm.fsub_d(8, 8, 7)
+    asm.fmul_d(8, 8, 26)
+    asm.fmsub_d(9, 8, 20, 18)
+    asm.fmul_d(10, 8, 8)
+    asm.fmadd_d(10, 10, 19, 16)
+    asm.fmsub_d(10, 8, 17, 10)
+    asm.fmsub_d(10, 8, 17, 10)
+    asm.fmul_d(10, 10, 21)
+    asm.fmsub_d(10, 9, 9, 10)
+    asm.fsqrt_d(10, 10)
+    asm.fabs_d(9, 9)
+    asm.fdiv_d(8, 9, 10)
+    asm.fsqrt_d(1, 1)
+    asm.fdiv_d(1, 1, 6)
+    asm.fmin_d(8, 8, 1)
     asm.fmov_d(0, 8)
     asm.bl("_rv_from_f")
     asm.str_d(0, 20, OUT_IV_RV_Q)
 
     asm.ldr_d(7, STATE, WS_F_CRIT)
-    asm.fsub_d(0, 8, 7)
-    asm.bl("_rv_from_f")
+    _rv_alpha(asm, 8, 7)
     asm.str_d(0, 20, OUT_IV_RV_QA)
 
     asm.fmul_d(0, 8, 8)
@@ -1985,7 +2087,12 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.str_d(11, STATE, WS_Q_DET)
 
     # Exact unconfounded AR CI
+    asm.ldr(9, STATE, WS_IN_PTR)
+    asm.ldr_d(12, 9, 112)
+    asm.fcmp_d_zero(12)
+    asm.b_cond("gt", "_ar_tc_set")
     asm.ldr_d(12, STATE, WS_TCRIT)
+    asm.label("_ar_tc_set")
     asm.fdiv_d(12, 12, 6)  # c_ci = t_crit / sqrt(dof)
     asm.fmul_d(12, 12, 12)  # c2
     asm.ldr_d_lit(13, "k_one")
@@ -2095,21 +2202,22 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.dup_2d_elem0(29, 0)  # v29 = r2w * inv_1mr2w
     asm.dup_2d_elem0(30, 2)  # v30 = inv_1mr2w
 
+    _ws_addr(asm, 11, OFF_AUG)
+    asm.fsqrt_d(13, 0)
+    asm.fsqrt_d(14, 2)
+    asm.dup_2d_elem0(14, 14)
+    asm.dup_2d_elem0(15, 13)
     asm.ldr_q_lit(31, "v_step_idx")  # v31 = [0.0, 1.0]
     asm.lsr_imm(10, 22, 1)
     asm.cbz(10, "_ivg_j_tail")
     asm.label("_ivg_j_vec")
     asm.fmul_2d(0, 31, 16)  # v0 = r2y
     asm.fmul_2d(1, 0, 29)  # v1 = c2_g
-    asm.fsqrt_2d(2, 1)  # bf
-
-    # grid_iv_ar_t
-    asm.movi_2d_zero(3)
-    asm.fadd_2d(3, 18, 3)
+    asm.ldp_q_post(2, 4, 11, 32)
+    asm.fmul_2d(2, 2, 15)
+    asm.orr_v16b(3, 18, 18)
     asm.fmls_2d(3, 19, 2)
-    asm.fsub_2d(4, 17, 0)
-    asm.fmul_2d(4, 4, 30)
-    asm.fsqrt_2d(4, 4)
+    asm.fmul_2d(4, 4, 14)
     asm.fmul_2d(4, 20, 4)
     asm.fdiv_2d(3, 3, 4)
     asm.str_q_post(3, 24, 16)
@@ -2250,21 +2358,6 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     asm.ldr(2, STATE, WS_OUT_BYTES)
     asm.bl("_write_file")
 
-    # Print concise summary line to stdout
-    emit_write_literal(asm, "_msg_ols", b"OLS_EST=")
-    asm.ldr_d(0, STATE, WS_OLS_EST)
-    asm.bl("_print_f64")
-    emit_write_literal(asm, "_msg_rv", b" RV_Q=")
-    asm.ldr_d(0, STATE, WS_RV_Q)
-    asm.bl("_print_f64")
-    emit_write_literal(asm, "_msg_iv", b" IV_EST=")
-    asm.ldr_d(0, 20, OUT_IV_EST)
-    asm.bl("_print_f64")
-    emit_write_literal(asm, "_msg_ost", b" OSTER_BETA=")
-    asm.ldr_d(0, STATE, WS_OSTER_BETA_STAR)
-    asm.bl("_print_f64")
-    emit_write_literal(asm, "_msg_nl", b"\n")
-
     # Cleanup mmap allocations and exit 0
     asm.ldr(0, STATE, WS_IN_PTR)
     asm.ldr(1, STATE, WS_IN_SIZE)
@@ -2282,7 +2375,6 @@ def build_sensemakr_kernel(out_path: pathlib.Path) -> dict:
     _emit_sub_eval_and_bisect_cubic(asm)
     emit_open_lseek_mmap_ro_subroutine(asm, "_open_mmap_ro")
     emit_write_file_subroutine(asm, "_write_file")
-    emit_print_f64_subroutine(asm, "_print_f64")
 
     raw_bytes, code_len = asm.assemble()
     return emit_macho_arm64(raw_bytes, code_len, out_path, identifier="silicon_sensemakr")
